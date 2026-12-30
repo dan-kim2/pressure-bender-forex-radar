@@ -86,6 +86,18 @@ def status():
     })
 
 
+from study_48h import run_48h_study
+
+
+@app.get("/api/study/48h")
+def study_48h():
+    """Run the requested last-48-hour, two-day M15 repeatability study."""
+    try:
+        return jsonify(run_48h_study())
+    except Exception as exc:
+        return jsonify({"status": "error", "reason": str(exc)[:240]}), 500
+
+
 @app.get("/api/symbols")
 def symbols():
     return jsonify({"count": len(SYMBOLS), "symbols": SYMBOLS})
