@@ -3,7 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import time
-from threading import Lock
+from threading import Lock, Thread
 
 import pandas as pd
 import yfinance as yf
@@ -16,7 +16,8 @@ app = Flask(__name__)
 CACHE_SECONDS = 120
 _cache = {}
 _cache_lock = Lock()
-_last_scan = {"started_at": None, "finished_at": None, "scanned": 0, "available": 0, "unavailable": 0}
+_scan_state = {"running": False, "started_at": None, "finished_at": None, "scanned": 0, "available": 0, "unavailable": 0, "results": [], "unavailable_symbols": []}
+_scan_lock = Lock()
 DATA_SOURCE = "Yahoo Finance public chart feed (via yfinance) — not Pepperstone/MT5"
 
 
@@ -80,7 +81,7 @@ def status():
         "service": "Pressure Bender Forex Radar", "data_source": DATA_SOURCE,
         "timeframe": "15m", "analysis_mode": "closed candles only",
         "watchlist_size": len(SYMBOLS), "cached_available": available,
-        "cached_unavailable": unavailable, "last_scan": _last_scan,
+        "cached_unavailable": unavailable, "last_scan": {k: v for k, v in _scan_state.items() if k not in ("results", "unavailable_symbols")},
         "warning": "Not a Pepperstone/MT5 feed. Yahoo coverage and delays vary; Render free services may sleep."
     })
 
@@ -95,26 +96,48 @@ def analyze_one(symbol):
     return jsonify(analyze_symbol(symbol, force=True))
 
 
+def _scan_worker():
+    try:
+        results = []
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = [pool.submit(analyze_symbol, symbol, True) for symbol in SYMBOLS]
+            for future in as_completed(futures):
+                results.append(future.result())
+        available = [item for item in results if item.get("status") == "available"]
+        unavailable = [item for item in results if item.get("status") != "available"]
+        available.sort(key=lambda item: item.get("score", 0), reverse=True)
+        with _scan_lock:
+            _scan_state.update({
+                "running": False, "finished_at": datetime.now(timezone.utc).isoformat(),
+                "scanned": len(results), "available": len(available), "unavailable": len(unavailable),
+                "results": available, "unavailable_symbols": unavailable
+            })
+    except Exception as exc:
+        with _scan_lock:
+            _scan_state.update({"running": False, "error": str(exc)[:200],
+                                "finished_at": datetime.now(timezone.utc).isoformat()})
+
+
 @app.get("/api/radar")
 def radar():
-    _last_scan["started_at"] = datetime.now(timezone.utc).isoformat()
-    results = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = [pool.submit(analyze_symbol, symbol, True) for symbol in SYMBOLS]
-        for future in as_completed(futures):
-            results.append(future.result())
-    available = [item for item in results if item.get("status") == "available"]
-    unavailable = [item for item in results if item.get("status") != "available"]
-    available.sort(key=lambda item: item.get("score", 0), reverse=True)
-    _last_scan.update({
-        "finished_at": datetime.now(timezone.utc).isoformat(),
-        "scanned": len(results), "available": len(available), "unavailable": len(unavailable)
-    })
-    return jsonify({
-        "scanned": len(results), "available": len(available), "unavailable": len(unavailable),
-        "data_source": DATA_SOURCE, "timeframe": "15m",
-        "results": available, "unavailable_symbols": unavailable
-    })
+    with _scan_lock:
+        if _scan_state["running"]:
+            return jsonify({"status": "running"}), 202
+        _scan_state.update({
+            "running": True, "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None, "scanned": 0, "available": 0, "unavailable": 0,
+            "results": [], "unavailable_symbols": []
+        })
+    Thread(target=_scan_worker, daemon=True).start()
+    return jsonify({"status": "started", "message": "Scan running in background."}), 202
+
+
+@app.get("/api/results")
+def results():
+    with _scan_lock:
+        snapshot = dict(_scan_state)
+    snapshot.update({"data_source": DATA_SOURCE, "timeframe": "15m"})
+    return jsonify(snapshot)
 
 
 PAGE = r"""
@@ -145,7 +168,7 @@ let allRows=[];
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function rowHtml(x){const up=x.direction==="BULLISH";const c=up?"up":"down";return '<tr><td class="pair">'+esc(x.symbol)+'</td><td><span class="pill">'+esc(x.classification)+'</span></td><td class="'+c+'">'+(up?'▲ BUY':'▼ SELL')+'</td><td>'+esc(x.pressure_state)+'</td><td>'+x.plus_di.toFixed(1)+' / '+x.plus_di_ema.toFixed(1)+'</td><td>'+x.minus_di.toFixed(1)+' / '+x.minus_di_ema.toFixed(1)+'</td><td>'+x.adx.toFixed(1)+' '+(x.adx_rising?'↗':'↘')+'</td><td>'+esc(x.push_state)+'</td><td>'+(x.directional_efficiency*100).toFixed(0)+'%</td><td><b>'+x.score+'</b></td></tr>';}
 function filterRows(){const q=document.getElementById('filter').value.toLowerCase();const rows=allRows.filter(x=>(x.symbol+' '+x.pressure_state+' '+x.classification).toLowerCase().includes(q));document.getElementById('rows').innerHTML=rows.length?rows.map(rowHtml).join(''):'<tr><td colspan="10" class="empty">No matching pairs.</td></tr>';}
-async function runScan(){const b=document.getElementById('scan');b.disabled=true;b.textContent='SCANNING…';document.getElementById('scanstate').textContent='Requesting completed 15-minute candles. This may take a minute.';try{const r=await fetch('/api/radar');const d=await r.json();if(!r.ok)throw new Error(d.error||'Scan failed');allRows=d.results||[];document.getElementById('available').textContent=d.available;document.getElementById('unavailable').textContent=d.unavailable;document.getElementById('scanstate').textContent='Scanned '+d.scanned+' pairs · '+d.available+' returned data · '+d.unavailable+' unavailable';document.getElementById('source').textContent=d.data_source;filterRows();}catch(e){document.getElementById('scanstate').textContent='Scan error: '+e.message;}finally{b.disabled=false;b.textContent='SCAN 55 PAIRS ↗';}}
+async function runScan(){const b=document.getElementById('scan');b.disabled=true;b.textContent='SCANNING…';document.getElementById('scanstate').textContent='Requesting completed 15-minute candles…';try{await fetch('/api/radar');let d;do{await new Promise(resolve=>setTimeout(resolve,2500));const r=await fetch('/api/results');d=await r.json();document.getElementById('scanstate').textContent=d.running?'Scanning pairs in background…':('Scanned '+d.scanned+' pairs · '+d.available+' returned data · '+d.unavailable+' unavailable');}while(d.running);if(d.error)throw new Error(d.error);allRows=d.results||[];document.getElementById('available').textContent=d.available;document.getElementById('unavailable').textContent=d.unavailable;document.getElementById('source').textContent=d.data_source;filterRows();}catch(e){document.getElementById('scanstate').textContent='Scan error: '+e.message;}finally{b.disabled=false;b.textContent='SCAN 55 PAIRS ↗';}}
 </script></body></html>
 """
 
