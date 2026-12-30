@@ -11,8 +11,19 @@ DI_EMA_LENGTH = 5
 
 
 def _wilder(series: pd.Series, length: int) -> pd.Series:
-    # Wilder's RMA recursion (alpha = 1 / length).
-    return series.ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean()
+    # Wilder RMA with an SMA seed over the first length valid observations.
+    clean = series.astype(float)
+    valid = clean.dropna()
+    out = pd.Series(np.nan, index=clean.index, dtype=float)
+    if len(valid) < length:
+        return out
+    seed_index = valid.index[length - 1]
+    previous = float(valid.iloc[:length].mean())
+    out.loc[seed_index] = previous
+    for idx, value in valid.iloc[length:].items():
+        previous = (previous * (length - 1) + float(value)) / length
+        out.loc[idx] = previous
+    return out
 
 
 def analyze_ohlc(frame: pd.DataFrame, symbol: str = "UNKNOWN") -> dict:
