@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import time
 from threading import Lock, Thread
 
-import pandas as pd
-import yfinance as yf
 from flask import Flask, jsonify, render_template_string
 
+from ctrader_feed import CTraderFeed
 from engine import analyze_ohlc
 from symbols import SYMBOLS
 
@@ -18,48 +16,42 @@ _cache = {}
 _cache_lock = Lock()
 _scan_state = {"running": False, "started_at": None, "finished_at": None, "scanned": 0, "available": 0, "unavailable": 0, "results": [], "unavailable_symbols": []}
 _scan_lock = Lock()
-DATA_SOURCE = "Yahoo Finance public chart feed (via yfinance) — not Pepperstone/MT5"
+SOURCE_NAME = "Pepperstone cTrader"
+DATA_SOURCE = "Pepperstone cTrader Open API"
 
 
-def _fetch_and_analyze(symbol: str) -> dict:
-    ticker = f"{symbol}=X"
+def _fetch_and_analyze(feed: CTraderFeed, symbol: str) -> dict:
     try:
-        raw = yf.download(ticker, period="5d", interval="15m", auto_adjust=False,
-                          progress=False, threads=False, timeout=15)
-        if raw is None or raw.empty:
-            raise ValueError("No Yahoo Finance candles for this pair.")
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        raw = raw.loc[:, ~raw.columns.duplicated()].copy()
-        if not isinstance(raw.index, pd.DatetimeIndex):
-            raise ValueError("Unexpected candle timestamps.")
-        raw.index = raw.index.tz_localize("UTC") if raw.index.tz is None else raw.index.tz_convert("UTC")
-        # Yahoo timestamps each candle by its opening time; exclude a still-forming bar.
-        cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=15)
-        raw = raw.loc[raw.index <= cutoff]
-        if len(raw) < 40:
+        frame = feed.candles(symbol)
+        if len(frame) < 40:
             raise ValueError("Not enough completed 15-minute candles from source.")
-        result = analyze_ohlc(raw, symbol)
-        result.update({"data_source": "Yahoo Finance", "source_ticker": ticker, "status": "available"})
-        return result
+        result = analyze_ohlc(frame, symbol)
+        result.update({"data_source": SOURCE_NAME, "status": "available"})
     except Exception as exc:
-        return {"symbol": symbol, "timeframe": "15m", "status": "unavailable",
-                "reason": str(exc)[:180], "data_source": "Yahoo Finance"}
+        result = _unavailable(symbol, exc)
+    with _cache_lock:
+        _cache[symbol] = (time.time(), result)
+    return result
+
+
+def _unavailable(symbol: str, exc: Exception) -> dict:
+    return {"symbol": symbol, "timeframe": "15m", "status": "unavailable",
+            "reason": str(exc)[:180], "data_source": SOURCE_NAME}
 
 
 def analyze_symbol(symbol: str, force: bool = False) -> dict:
     symbol = symbol.upper().strip()
     if symbol not in SYMBOLS:
         return {"symbol": symbol, "status": "error", "reason": "Symbol is not in the configured watchlist."}
-    now = time.time()
     with _cache_lock:
         cached = _cache.get(symbol)
-        if not force and cached and now - cached[0] < CACHE_SECONDS:
+        if not force and cached and time.time() - cached[0] < CACHE_SECONDS:
             return cached[1]
-    result = _fetch_and_analyze(symbol)
-    with _cache_lock:
-        _cache[symbol] = (time.time(), result)
-    return result
+    try:
+        with CTraderFeed() as feed:
+            return _fetch_and_analyze(feed, symbol)
+    except Exception as exc:
+        return _unavailable(symbol, exc)
 
 
 @app.get("/")
@@ -82,7 +74,7 @@ def status():
         "timeframe": "15m", "analysis_mode": "closed candles only",
         "watchlist_size": len(SYMBOLS), "cached_available": available,
         "cached_unavailable": unavailable, "last_scan": {k: v for k, v in _scan_state.items() if k not in ("results", "unavailable_symbols")},
-        "warning": "Not a Pepperstone/MT5 feed. Yahoo coverage and delays vary; Render free services may sleep."
+        "warning": "Verify spreads with your broker. Render free services may sleep."
     })
 
 
@@ -109,25 +101,23 @@ def analyze_one(symbol):
 
 
 def _scan_worker():
+    error = None
+    available, unavailable = [], []
     try:
-        results = []
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futures = [pool.submit(analyze_symbol, symbol, True) for symbol in SYMBOLS]
-            for future in as_completed(futures):
-                results.append(future.result())
-        available = [item for item in results if item.get("status") == "available"]
-        unavailable = [item for item in results if item.get("status") != "available"]
-        available.sort(key=lambda item: item.get("score", 0), reverse=True)
-        with _scan_lock:
-            _scan_state.update({
-                "running": False, "finished_at": datetime.now(timezone.utc).isoformat(),
-                "scanned": len(results), "available": len(available), "unavailable": len(unavailable),
-                "results": available, "unavailable_symbols": unavailable
-            })
+        with CTraderFeed() as feed:
+            for symbol in SYMBOLS:
+                item = _fetch_and_analyze(feed, symbol)
+                (available if item["status"] == "available" else unavailable).append(item)
+                with _scan_lock:
+                    _scan_state.update({"scanned": len(available) + len(unavailable),
+                                        "available": len(available), "unavailable": len(unavailable)})
     except Exception as exc:
-        with _scan_lock:
-            _scan_state.update({"running": False, "error": str(exc)[:200],
-                                "finished_at": datetime.now(timezone.utc).isoformat()})
+        error = str(exc)[:200]
+    available.sort(key=lambda item: item.get("score", 0), reverse=True)
+    with _scan_lock:
+        _scan_state.update({"running": False, "error": error, "results": available,
+                            "unavailable_symbols": unavailable,
+                            "finished_at": datetime.now(timezone.utc).isoformat()})
 
 
 @app.get("/api/radar")
@@ -138,7 +128,7 @@ def radar():
         _scan_state.update({
             "running": True, "started_at": datetime.now(timezone.utc).isoformat(),
             "finished_at": None, "scanned": 0, "available": 0, "unavailable": 0,
-            "results": [], "unavailable_symbols": []
+            "results": [], "unavailable_symbols": [], "error": None
         })
     Thread(target=_scan_worker, daemon=True).start()
     return jsonify({"status": "started", "message": "Scan running in background."}), 202
@@ -169,10 +159,10 @@ button{background:var(--green);color:#07130f;border:0;border-radius:10px;padding
 @media(max-width:760px){main{padding:18px 12px 40px}.grid{grid-template-columns:repeat(2,1fr)}.v{font-size:22px}.top{align-items:flex-start}}
 </style></head><body><main>
 <div class="top"><div><div class="brand">PRESSURE BENDER / INTELLIGENCE SYSTEM</div><div class="title">FOREX RADAR<span style="color:var(--green)">.</span></div><div class="sub">15-minute pressure intelligence · closed candles · analysis only</div></div><button id="scan" onclick="runScan()">SCAN 55 PAIRS ↗</button></div>
-<div class="notice"><b>DATA FEED NOTICE:</b> Initial build uses Yahoo Finance public data, not Pepperstone or MT5. Coverage and delays vary by pair. Unsupported pairs are shown as unavailable — no synthetic prices. Render's free service may sleep.</div>
+<div class="notice"><b>DATA FEED:</b> Pepperstone candles via cTrader Open API. No synthetic prices. Render's free service may sleep.</div>
 <div class="grid"><div class="card"><div class="k">Watchlist</div><div class="v">{{ symbols_count }}</div></div><div class="card"><div class="k">Available</div><div class="v" id="available">—</div></div><div class="card"><div class="k">Unavailable</div><div class="v" id="unavailable">—</div></div><div class="card"><div class="k">Timeframe</div><div class="v">15M</div></div></div>
 <div class="toolbar"><div><b>Ranked opportunities</b><div class="sub" id="scanstate">Awaiting first scan.</div></div><input id="filter" placeholder="Filter pair or pressure state…" oninput="filterRows()"></div>
-<div class="panel"><div class="panelhead"><b>PRESSURE MATRIX</b><span class="muted" id="source">Yahoo Finance · 15m</span></div><div class="scroll"><table><thead><tr><th>Pair</th><th>Rating</th><th>Direction</th><th>DI Pressure State</th><th>+DI / EMA</th><th>−DI / EMA</th><th>ADX</th><th>Push</th><th>Efficiency</th><th>Score</th></tr></thead><tbody id="rows"><tr><td colspan="10" class="empty">Run a scan to load market data.</td></tr></tbody></table></div></div>
+<div class="panel"><div class="panelhead"><b>PRESSURE MATRIX</b><span class="muted" id="source">Pepperstone cTrader · 15m</span></div><div class="scroll"><table><thead><tr><th>Pair</th><th>Rating</th><th>Direction</th><th>DI Pressure State</th><th>+DI / EMA</th><th>−DI / EMA</th><th>ADX</th><th>Push</th><th>Efficiency</th><th>Score</th></tr></thead><tbody id="rows"><tr><td colspan="10" class="empty">Run a scan to load market data.</td></tr></tbody></table></div></div>
 <div class="foot">DI length 10 · DI EMA 5 (separate +DI and −DI averages) · ADX smoothing 7. Strong Developing is a rule-based classification, not a probability. Verify candles and spreads on your broker before trading. No auto-trading.</div>
 </main>
 <script>
@@ -180,7 +170,7 @@ let allRows=[];
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function rowHtml(x){const up=x.direction==="BULLISH";const c=up?"up":"down";return '<tr><td class="pair">'+esc(x.symbol)+'</td><td><span class="pill">'+esc(x.classification)+'</span></td><td class="'+c+'">'+(up?'▲ BUY':'▼ SELL')+'</td><td>'+esc(x.pressure_state)+'</td><td>'+x.plus_di.toFixed(1)+' / '+x.plus_di_ema.toFixed(1)+'</td><td>'+x.minus_di.toFixed(1)+' / '+x.minus_di_ema.toFixed(1)+'</td><td>'+x.adx.toFixed(1)+' '+(x.adx_rising?'↗':'↘')+'</td><td>'+esc(x.push_state)+'</td><td>'+(x.directional_efficiency*100).toFixed(0)+'%</td><td><b>'+x.score+'</b></td></tr>';}
 function filterRows(){const q=document.getElementById('filter').value.toLowerCase();const rows=allRows.filter(x=>(x.symbol+' '+x.pressure_state+' '+x.classification).toLowerCase().includes(q));document.getElementById('rows').innerHTML=rows.length?rows.map(rowHtml).join(''):'<tr><td colspan="10" class="empty">No matching pairs.</td></tr>';}
-async function runScan(){const b=document.getElementById('scan');b.disabled=true;b.textContent='SCANNING…';document.getElementById('scanstate').textContent='Requesting completed 15-minute candles…';try{await fetch('/api/radar');let d;do{await new Promise(resolve=>setTimeout(resolve,2500));const r=await fetch('/api/results');d=await r.json();document.getElementById('scanstate').textContent=d.running?'Scanning pairs in background…':('Scanned '+d.scanned+' pairs · '+d.available+' returned data · '+d.unavailable+' unavailable');}while(d.running);if(d.error)throw new Error(d.error);allRows=d.results||[];document.getElementById('available').textContent=d.available;document.getElementById('unavailable').textContent=d.unavailable;document.getElementById('source').textContent=d.data_source;filterRows();}catch(e){document.getElementById('scanstate').textContent='Scan error: '+e.message;}finally{b.disabled=false;b.textContent='SCAN 55 PAIRS ↗';}}
+async function runScan(){const b=document.getElementById('scan');b.disabled=true;b.textContent='SCANNING…';document.getElementById('scanstate').textContent='Requesting completed 15-minute candles…';try{await fetch('/api/radar');let d;do{await new Promise(resolve=>setTimeout(resolve,2500));const r=await fetch('/api/results');d=await r.json();document.getElementById('scanstate').textContent=d.running?'Scanning pairs in background…':('Scanned '+d.scanned+' pairs · '+d.available+' returned data · '+d.unavailable+' unavailable');}while(d.running);if(d.error)throw new Error(d.error);allRows=d.results||[];const bad=(d.unavailable_symbols||[])[0];if(bad)document.getElementById('scanstate').textContent+=' · '+bad.symbol+': '+bad.reason;document.getElementById('available').textContent=d.available;document.getElementById('unavailable').textContent=d.unavailable;document.getElementById('source').textContent=d.data_source;filterRows();}catch(e){document.getElementById('scanstate').textContent='Scan error: '+e.message;}finally{b.disabled=false;b.textContent='SCAN 55 PAIRS ↗';}}
 </script></body></html>
 """
 
